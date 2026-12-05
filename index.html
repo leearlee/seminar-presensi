@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#101014">
+  <title>Seminar Parenting - BUAHATI ISLAMIC SCHOOL KARAWANG</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #101014; font-family: Arial, sans-serif; }
+    #app-frame { display: block; width: 100%; height: 100%; height: 100dvh; border: 0; background: transparent; }
+    #camera-overlay {
+      position: fixed; inset: 0; z-index: 999999; display: none;
+      overflow-y: auto; padding: 16px; background: rgba(8, 10, 14, .97);
+      color: #fff; align-items: center; justify-content: center;
+    }
+    #camera-panel {
+      width: min(100%, 620px); margin: auto; padding: 18px;
+      border: 1px solid rgba(167,243,0,.7); border-radius: 16px;
+      background: #171a20; box-shadow: 0 10px 40px rgba(0,0,0,.45);
+    }
+    #camera-panel h1 { margin: 0 0 8px; text-align: center; font-size: 1.35rem; }
+    #camera-status { min-height: 42px; margin: 10px 0 14px; color: #d7dce2; text-align: center; line-height: 1.45; }
+    #qr-reader { width: 100%; overflow: hidden; border-radius: 12px; background: #000; }
+    #qr-reader video { object-fit: cover !important; }
+    .camera-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+    .camera-actions button {
+      flex: 1 1 140px; min-height: 46px; padding: 10px 14px; border: 0;
+      border-radius: 9px; font-size: 1rem; font-weight: 700; cursor: pointer;
+    }
+    #camera-start { background: #A7F300; color: #111; }
+    #camera-switch { background: #303945; color: #fff; }
+    #camera-close { background: #555d68; color: #fff; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .camera-note { margin: 12px 0 0; color: #aeb6c2; text-align: center; font-size: .82rem; line-height: 1.4; }
+  </style>
+</head>
+<body>
+  <!-- Aplikasi Apps Script tetap menjadi UI utama. -->
+  <iframe
+    id="app-frame"
+    title="Aplikasi Pendaftaran dan Presensi Seminar"
+    src="https://script.google.com/macros/s/AKfycbzSWzKkl_WQEAuEhbYUSyYx251CjDag1ZXTGI5hXuWUoMzve4kge-2Y5BgIMFBgaOHF/exec/exec"
+    allow="fullscreen"
+    referrerpolicy="strict-origin-when-cross-origin">
+  </iframe>
+
+  <!-- Kamera berjalan pada top-level GitHub Pages, bukan di sandbox Apps Script. -->
+  <section id="camera-overlay" aria-hidden="true">
+    <div id="camera-panel">
+      <h1>Scan QR Kehadiran</h1>
+      <p id="camera-status" role="status" aria-live="polite">Tekan Mulai Kamera untuk mengaktifkan kamera belakang.</p>
+      <div id="qr-reader"></div>
+      <div class="camera-actions">
+        <button id="camera-start" type="button">Mulai Kamera</button>
+        <button id="camera-switch" type="button" disabled>Ganti Kamera</button>
+        <button id="camera-close" type="button">Kembali</button>
+      </div>
+      <p class="camera-note">Arahkan QR bukti pendaftaran ke kamera. Setelah QR terbaca, tunggu hasil check-in sebelum memindai peserta berikutnya.</p>
+    </div>
+  </section>
+
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <script>
+    (() => {
+      'use strict';
+
+      const appFrame = document.getElementById('app-frame');
+      const overlay = document.getElementById('camera-overlay');
+      const statusEl = document.getElementById('camera-status');
+      const startBtn = document.getElementById('camera-start');
+      const switchBtn = document.getElementById('camera-switch');
+      const closeBtn = document.getElementById('camera-close');
+
+      const APP_ORIGIN = 'https://parentingbhis.github.io';
+      let qrScanner = null;
+      let cameraRunning = false;
+      let cameraStarting = false;
+      let scanInFlight = false;
+      let facingMode = 'environment';
+      let appFrameOrigin = null;
+
+      function setStatus(message) {
+        statusEl.textContent = message;
+      }
+
+      function isTrustedAppFrameMessage(event) {
+        if (event.source !== appFrame.contentWindow) return false;
+        if (event.origin === 'https://script.google.com') return true;
+        try {
+          const host = new URL(event.origin).hostname;
+          return event.origin.startsWith('https://') &&
+            (host === 'googleusercontent.com' || host.endsWith('.googleusercontent.com'));
+        } catch (_) {
+          return false;
+        }
+      }
+
+      function sendToApp(data) {
+        if (appFrame.contentWindow) {
+          // Target origin harus origin iframe Apps Script, bukan origin GitHub Pages.
+          appFrame.contentWindow.postMessage(data, appFrameOrigin || '*');
+        }
+      }
+
+      function openCameraPanel() {
+        overlay.style.display = 'flex';
+        overlay.setAttribute('aria-hidden', 'false');
+        scanInFlight = false;
+        startBtn.disabled = false;
+        startBtn.textContent = 'Mulai Kamera';
+        switchBtn.disabled = true;
+        setStatus('Scanner siap. Tekan Mulai Kamera dan izinkan akses kamera jika diminta.');
+      }
+
+      async function stopCamera() {
+        if (!qrScanner || !cameraRunning) {
+          cameraRunning = false;
+          return;
+        }
+        try {
+          await qrScanner.stop();
+        } catch (error) {
+          console.warn('Stop camera:', error);
+        }
+        cameraRunning = false;
+        switchBtn.disabled = true;
+      }
+
+      async function startCamera() {
+        if (cameraStarting || cameraRunning || scanInFlight) return;
+        if (typeof Html5Qrcode === 'undefined') {
+          setStatus('Library scanner gagal dimuat. Periksa koneksi internet lalu muat ulang halaman.');
+          return;
+        }
+
+        cameraStarting = true;
+        startBtn.disabled = true;
+        setStatus('Meminta akses kamera...');
+        try {
+          if (!qrScanner) qrScanner = new Html5Qrcode('qr-reader');
+          await qrScanner.start(
+            { facingMode: facingMode },
+            {
+              fps: 10,
+              qrbox: (viewWidth, viewHeight) => {
+                const side = Math.floor(Math.min(viewWidth, viewHeight) * 0.72);
+                return { width: side, height: side };
+              },
+              aspectRatio: 1.0
+            },
+            handleQrDecoded,
+            () => {}
+          );
+          cameraRunning = true;
+          switchBtn.disabled = false;
+          setStatus(facingMode === 'environment'
+            ? 'Kamera belakang aktif. Arahkan QR ke dalam kotak pemindaian.'
+            : 'Kamera depan aktif. Arahkan QR ke dalam kotak pemindaian.');
+        } catch (error) {
+          console.error('Camera start error:', error);
+          const detail = error && (error.name || error.message)
+            ? `${error.name || 'CameraError'}: ${error.message || ''}`
+            : String(error);
+          setStatus(`Kamera tidak dapat dijalankan. ${detail}. Pastikan izin kamera untuk parentingbhis.github.io diizinkan.`);
+          startBtn.disabled = false;
+        } finally {
+          cameraStarting = false;
+        }
+      }
+
+      async function handleQrDecoded(decodedText) {
+        if (!cameraRunning || scanInFlight) return;
+        const phone = String(decodedText || '').trim();
+
+        // QR seminar dibuat dari nomor HP peserta; batasi sesuai pola form pendaftaran.
+        if (!/^[0-9]{10,15}$/.test(phone)) {
+          setStatus('QR terbaca, tetapi formatnya bukan nomor HP 10–15 digit. Pastikan QR berasal dari bukti pendaftaran seminar.');
+          return;
+        }
+
+        scanInFlight = true;
+        await stopCamera();
+        startBtn.disabled = true;
+        switchBtn.disabled = true;
+        setStatus('QR berhasil dibaca. Mengirim nomor peserta ke aplikasi untuk proses check-in...');
+        sendToApp({ type: 'SEMINAR_QR_SCAN', phone: phone });
+      }
+
+      async function switchCamera() {
+        if (cameraStarting || scanInFlight) return;
+        const wasRunning = cameraRunning;
+        await stopCamera();
+        facingMode = facingMode === 'environment' ? 'user' : 'environment';
+        if (wasRunning) {
+          await startCamera();
+        } else {
+          setStatus(facingMode === 'environment' ? 'Kamera berikutnya: belakang.' : 'Kamera berikutnya: depan.');
+        }
+      }
+
+      async function closeCameraPanel() {
+        await stopCamera();
+        overlay.style.display = 'none';
+        overlay.setAttribute('aria-hidden', 'true');
+        scanInFlight = false;
+        sendToApp({ type: 'SEMINAR_SCANNER_CLOSED' });
+      }
+
+      window.addEventListener('message', (event) => {
+        if (!isTrustedAppFrameMessage(event)) return;
+        appFrameOrigin = event.origin;
+        const data = event.data || {};
+        if (data.type === 'SEMINAR_OPEN_SCANNER') {
+          openCameraPanel();
+        } else if (data.type === 'SEMINAR_CLOSE_SCANNER') {
+          closeCameraPanel();
+        } else if (data.type === 'SEMINAR_SWITCH_CAMERA') {
+          switchCamera();
+        } else if (data.type === 'SEMINAR_CHECKIN_RESULT') {
+          scanInFlight = false;
+          startBtn.disabled = false;
+          startBtn.textContent = 'Scan Berikutnya';
+          switchBtn.disabled = !cameraRunning;
+          const resultText = data.message || 'Respons check-in diterima.';
+          setStatus(`${resultText} Tekan Scan Berikutnya / Mulai Kamera untuk peserta selanjutnya.`);
+        } else if (data.type === 'SEMINAR_CHECKIN_ERROR') {
+          scanInFlight = false;
+          startBtn.disabled = false;
+          setStatus(`Gagal menghubungi server: ${data.message || 'Unknown error'}. Silakan coba lagi.`);
+        }
+      });
+
+      startBtn.addEventListener('click', startCamera);
+      switchBtn.addEventListener('click', switchCamera);
+      closeBtn.addEventListener('click', closeCameraPanel);
+
+      window.addEventListener('beforeunload', () => {
+        if (qrScanner && cameraRunning) qrScanner.stop().catch(() => {});
+      });
+    })();
+  </script>
+</body>
+</html>
